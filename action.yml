@@ -1,5 +1,5 @@
 name: "pre-commit-action"
-version: 1.1.0
+version: 1.2.0
 author: "test-devops"
 description: "安装 pre-commit 并对代码仓库执行钩子检查"
 
@@ -52,10 +52,52 @@ inputs:
         disabled_conditions: []
       validation:
         required_message: ""
+  repository:
+    description: "扫描目标仓标识（与 checkout 参数同名）：完整 .git URL（如 https://gitcode.com/owner/repo.git）或 owner/name 短写。非空时作为输出 git-url 并启用多仓模式（固定 --all-files 全量检查）；非法形态直接失败。缺省时从扫描根 git remote 推断（单仓既有行为）"
+    required: false
+    default: ""
+    layout:
+      type: "input"
+      label: "目标仓标识"
+      extend_prop:
+        visible_conditions: []
+        disabled_conditions: []
+      validation:
+        required_message: ""
+  ref:
+    description: "扫描目标仓引用（分支 / tag / commitId，与 checkout 参数同名）。非空时直接作为输出 branch-name（优先级最高，短路 git 推断）；缺省时从扫描根 HEAD 推断：分支名 → 精确 tag → 短 sha（单仓不做短 sha 兜底）"
+    required: false
+    default: ""
+    layout:
+      type: "input"
+      label: "目标仓引用"
+      extend_prop:
+        visible_conditions: []
+        disabled_conditions: []
+      validation:
+        required_message: ""
+  path:
+    description: "扫描根目录，相对 workspace 的路径（与 checkout 参数同名）。'./' 与 '.' 视同未提供（缺省沿用 repo_workspace → 自动定位 .git → 当前目录）；目录不存在、非目录或解析到工作区外直接失败。单独传入不改变单仓/多仓判定"
+    required: false
+    default: ""
+    layout:
+      type: "input"
+      label: "扫描根目录"
+      extend_prop:
+        visible_conditions: []
+        disabled_conditions: []
+      validation:
+        required_message: ""
 
 outputs:
   sarif-files:
     description: "收集/兜底生成的 SARIF 文件绝对路径列表（逗号分隔，可空）。可直接传给 openlibing-upload-sarif 的 sarif-file input 完成上传"
+  git-url:
+    description: "目标仓完整 URL（剥内嵌凭证），供下游上传归属使用"
+  branch-name:
+    description: "目标仓分支名：ref 优先，其次由扫描根 git 推断"
+  commit-id:
+    description: "目标仓 HEAD 提交 ID；取不到时回落平台 SHA，再取不到为空"
 
 runs:
   using: "node16"

@@ -15,6 +15,7 @@
 | -------------------------- | ------------------------------------------- | ------------------ |
 | PR（mr/pull_request/note） | `--from-ref origin/<baseRef> --to-ref HEAD` | 仅检查 PR 变更文件 |
 | 其他事件                   | `--all-files`                               | 全量检查所有文件   |
+| 多仓模式（见下节）         | `--all-files`                               | 固定全量，不做增量 |
 
 PR 增量检查流程：
 
@@ -32,6 +33,9 @@ PR 增量检查流程：
 | extra_args | pre-commit 运行参数。为空时自动判断：PR 事件检查增量文件，非 PR 检查全量；填写时按指定参数执行                                                                                                                                                                     | 否   | 空（自动判断）           |
 | report-dir | SARIF 报告约定目录（机器临时目录，非代码仓目录）。插件扫描该目录下 `*.sarif` 作为用户提供的报告；工具未提供时按支持列表解析 pre-commit 日志兜底生成 `<tool>.sarif` 到该目录。只生成报告文件，上传由 workflow 中 openlibing-upload-sarif 完成                       | 否   | /tmp/pre-commit-reports/ |
 | sarif-file | SARIF 文件/目录路径，逗号分隔支持多值（与 openlibing-upload-sarif 的 `sarif_file` 一致）：单个文件、多个文件、单个目录、多个目录（目录自动扫描其中所有 `.sarif` 文件，非递归）。填写后优先于 `report-dir` 目录扫描；未填写时回退扫描 `report-dir` 目录下 `*.sarif` | 否   | 空（回退 report-dir）    |
+| repository | 扫描目标仓标识（与 checkout 参数同名）：完整 `.git` URL 或 `owner/name` 短写。非空时作为 `git-url` 输出并启用多仓模式（固定 `--all-files`）；非法形态直接失败                                                                                                      | 否   | 空（从 remote 推断）     |
+| ref        | 扫描目标仓引用（分支 / tag / commitId）。非空时直接作为 `branch-name` 输出（短路 git 推断）；缺省时从扫描根 HEAD 推断                                                                                                                                              | 否   | 空（自动推断）           |
+| path       | 扫描根目录（相对 workspace）。`./` 与 `.` 视同未提供；目录不存在、非目录或越出工作区直接失败。单独传入不改变单仓/多仓判定                                                                                                                                          | 否   | 空（自动定位）           |
 
 > **报告生成约定**：报告数据源优先级为 ① 输入 `sarif-file` 指定的文件/目录（支持逗号多值）；② 报告目录 `report-dir` 下已有的 `*.sarif`；③ 均无且日志有失败钩子时走兜底能力。同一工具已提供报告则直接使用，不再日志解析。插件只负责生成报告文件，**不负责上传回调**（SARIF 的 uri 归一化与代码上下文补齐由 openlibing-upload-sarif 统一完成）。
 
@@ -40,8 +44,58 @@ PR 增量检查流程：
 | 参数        | 说明                                                                                                               |
 | ----------- | ------------------------------------------------------------------------------------------------------------------ |
 | sarif-files | 收集/兜底生成的 SARIF 文件绝对路径列表（逗号分隔，可空），可直接传给 openlibing-upload-sarif 的 `sarif-file` input |
+| git-url     | 目标仓完整 URL（已剥内嵌凭证），供下游上传归属使用                                                                 |
+| branch-name | 目标仓分支名：`ref` 优先，其次由扫描根 git 推断（分支名 → 精确 tag → 多仓场景短 sha）                              |
+| commit-id   | 目标仓 HEAD 提交 ID；git 取不到时回落平台 `ATOMGIT_SHA` / `GITHUB_SHA`，仍取不到为空                               |
 
 > 运行结果不通过 output 暴露：PR 门禁场景失败直接 `exit(1)` 使 step 失败（流水线状态即结果）；版本级触发场景失败仅告警提示。
+
+## 多仓扫描（matrix）
+
+多仓场景通过 `repository` / `ref` / `path` 三个输入接入（与 checkout 参数同名），**固定 `--all-files` 全量检查**，不做多仓增量；单仓行为不变。
+
+- 多仓门控：`repository` 非空，或扫描根 remote 与平台仓标识不一致；仅传 `path` 不触发多仓
+- 归属输出：`git-url`（剥凭证）/ `branch-name`（`ref` 优先，否则 git 推断）/ `commit-id`（HEAD，回落平台 SHA）；git 推断失败仅告警，不阻断扫描
+- 本期限制：上传归因仍需平台侧支持（upload-sarif 暂不接受归属覆盖，结果仍按 CI 仓归因）
+
+```yaml
+# .gitcode/workflows/pre-commit-multi-repo.yml
+on:
+  workflow_dispatch:
+jobs:
+  pre-commit:
+    runs-on: ["ubuntu-latest", "x64", "small"]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repository: https://gitcode.com/openlibing/repo-a.git
+            ref: main
+            path: repo-a
+          - repository: https://gitcode.com/openlibing/repo-b.git
+            ref: release-1.0
+            path: repo-b
+    steps:
+      - name: Checkout target repo
+        uses: checkout
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          path: ${{ matrix.path }}
+          fetch-depth: 0
+      - name: Pre-commit scan
+        id: pc
+        uses: openlibing/pre-commit-action@v1.2.0
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          path: ${{ matrix.path }}
+      - name: Upload SARIF
+        if: always() && steps.pc.outputs.sarif-files != ''
+        uses: openlibing/openlibing-upload-sarif@v1.2.10
+        with:
+          sarif-file: ${{ steps.pc.outputs.sarif-files }}
+```
 
 ## 环境变量（镜像源配置，强烈建议配置）
 
@@ -61,7 +115,7 @@ jobs:
   pre-commit:
     steps:
       - name: run pre-commit
-        uses: openlibing/pre-commit-action@v1.1.0
+        uses: openlibing/pre-commit-action@v1.2.0
         env:
           PIP_MIRROR_DEFAULT: https://mirrors.huaweicloud.com/repository/pypi/simple
           GO_PROXY_DEFAULT: https://mirrors.huaweicloud.com/repository/goproxy/
@@ -102,7 +156,7 @@ jobs:
           cache: true
       - name: run pre-commit (generate sarif)
         id: pre-commit
-        uses: openlibing/pre-commit-action@v1.1.0
+        uses: openlibing/pre-commit-action@v1.2.0
         with:
           report-dir: /tmp/pre-commit-reports/
       - name: upload sarif reports
