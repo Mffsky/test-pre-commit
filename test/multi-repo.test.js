@@ -35,7 +35,7 @@ const {
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 
-const CREDENTIAL_REMOTE = 'https://user:pass@gitcode.com/openlibing/repo-a.git';
+const CREDENTIAL_REMOTE = 'https://user:pass@gitcode.com/openlibing/repo-a.git'; // gitleaks:allow -- 测试夹具：内嵌凭证 URL，非真实凭据
 
 let tmpRoot;
 let workspace;
@@ -171,7 +171,7 @@ test('extractCleanGitUrl：剥内嵌凭证与尾斜杠', () => {
     extractCleanGitUrl('https://gitcode.com/openlibing/repo-a//'),
     'https://gitcode.com/openlibing/repo-a'
   );
-  assert.strictEqual(extractCleanGitUrl('https://user:p@ss@gitcode.com/o/r.git'), 'https://gitcode.com/o/r.git');
+  assert.strictEqual(extractCleanGitUrl('https://user:p@ss@gitcode.com/o/r.git'), 'https://gitcode.com/o/r.git'); // gitleaks:allow -- 测试夹具：密码含 @ 的剥凭证用例，非真实凭据
   assert.strictEqual(extractCleanGitUrl(''), '');
 });
 
@@ -185,7 +185,7 @@ test('resolveGitUrl：短写补全 host、完整 URL 剥凭证、非法抛错', 
   assert.strictEqual(resolveGitUrl('openlibing/repo-b', CREDENTIAL_REMOTE), 'https://gitcode.com/openlibing/repo-b');
   assert.strictEqual(resolveGitUrl('openlibing/repo-b', ''), 'https://gitcode.com/openlibing/repo-b');
   assert.strictEqual(resolveGitUrl('', CREDENTIAL_REMOTE), 'https://gitcode.com/openlibing/repo-a.git');
-  assert.strictEqual(resolveGitUrl('https://user:pass@gitcode.com/o/r.git', ''), 'https://gitcode.com/o/r.git');
+  assert.strictEqual(resolveGitUrl('https://user:pass@gitcode.com/o/r.git', ''), 'https://gitcode.com/o/r.git'); // gitleaks:allow -- 测试夹具：完整 URL 剥凭证用例，非真实凭据
   assert.strictEqual(resolveGitUrl('', ''), '');
   assert.throws(() => resolveGitUrl('https://bad', CREDENTIAL_REMOTE), /invalid repository: https:\/\/bad/);
 });
