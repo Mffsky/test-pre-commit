@@ -9,6 +9,18 @@ const fs = __nccwpck_require__(896);
 const os = __nccwpck_require__(857);
 const path = __nccwpck_require__(928);
 const { buildToolSarif, matchToolParser } = __nccwpck_require__(806);
+const { sanitizeLogValue } = __nccwpck_require__(900);
+const {
+  normalizePathInput,
+  resolveSourceDir,
+  isFullGitUrl,
+  isValidRepoShortName,
+  resolveGitUrl,
+  resolveRefFromGit,
+  deriveCommitId,
+  isMultiRepoMode
+} = __nccwpck_require__(667);
+const { resolveReportedBranch } = __nccwpck_require__(610);
 
 // 镜像地址改为环境变量注入（PIP_MIRROR_DEFAULT / GO_PROXY_DEFAULT），源码不再硬编码第三方镜像公网地址；
 // 未配置时回退到官方源。PIP_ORIGINAL / GO_PROXY_ORIGINAL 为官方源地址，属功能必需，登记白名单（合规例外）。
@@ -93,14 +105,6 @@ function execFile(cmd, args, options = {}) {
 
 function sanitizePath(pathStr) {
   return pathStr.replace(/(\d+\.\d+\.\d+\.\d+)/g, '[IP_ADDRESS]');
-}
-
-/** 清洗日志中的不可信输入（Ref issue #48）：剔除 \r\n 与不可见控制字符，
- * 防止外部可控内容（extra_args、文件名、命令参数）注入伪造日志行。
- * 正常单行内容经清洗后保持不变。 */
-function sanitizeLogValue(value) {
-  // eslint-disable-next-line no-control-regex
-  return String(value).replace(/[\r\n\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
 }
 
 // 数组传参执行，不经 shell 解析（Ref issue #26）；stderr 丢弃，仅捕获 stdout
@@ -295,10 +299,19 @@ function resolveBaseRef(baseRef) {
   return 'FETCH_HEAD';
 }
 
-function buildAutoArgs() {
+/** 构造 pre-commit 运行参数。
+ * 优先级：extra_args（调用方已提前处理）> 多仓全量 > 单仓 PR 增量 > 默认全量。
+ * @param {boolean} multiRepo 是否多仓模式（多仓固定全量，不做单仓 PR 增量）
+ */
+function buildAutoArgs(multiRepo) {
   const eventName = (process.env.ATOMGIT_EVENT_NAME || '').toLowerCase();
   const baseRef = process.env.ATOMGIT_BASE_REF || '';
   console.log(`[INFO] 当前事件: ${eventName || '(未知)'}, 目标分支: ${sanitizeLogValue(baseRef) || '(无)'}`);
+
+  if (multiRepo) {
+    console.log('[INFO] 多仓模式：固定使用 --all-files 全量检查（不做单仓 PR 增量）');
+    return { type: 'args', args: '--all-files' };
+  }
 
   if ((eventName === 'mr' || eventName === 'pull_request' || eventName === 'note') && baseRef) {
     console.log(`[INFO] 检测到 PR 事件，目标分支: ${sanitizeLogValue(baseRef)}`);
@@ -713,9 +726,124 @@ function registerTmpReportCleanup(cleanupState) {
   });
 }
 
+/** 校验新输入形态（fail-closed）：repository 必须为完整 .git URL 或 owner/name；
+ * ref 禁止空白与控制字符（其值会被直接作为输出上报）。
+ * @returns {string} 错误信息；合法时为空串 */
+function validateInputs(repository, ref) {
+  if (repository && !isFullGitUrl(repository) && !isValidRepoShortName(repository)) {
+    return `repository 输入非法（需为完整 .git URL 或 owner/name）: ${sanitizeLogValue(repository)}`;
+  }
+  // eslint-disable-next-line no-control-regex
+  if (ref && /[\s\u0000-\u001f\u007f]/.test(ref)) {
+    return 'ref 输入非法（禁止空白与控制字符）';
+  }
+  return '';
+}
+
+/** 计算并写出归属信息（git-url / branch-name / commit-id）。
+ * git 推断失败只告警、对应输出为空，不阻断扫描（fail-open）。
+ * @param {string} repository repository 输入
+ * @param {string} ref ref 输入（非空时直接作为 branch-name）
+ * @param {boolean} multiRepo 是否多仓模式（决定短 sha 兜底是否启用）
+ */
+function writeAttributionOutputs(repository, ref, multiRepo) {
+  const cwd = process.cwd();
+
+  let gitUrl = '';
+  try {
+    gitUrl = resolveGitUrl(repository, execCapture(['git', 'remote', 'get-url', 'origin']));
+  } catch (e) {
+    console.log(`[WARN] git-url 解析失败，输出为空: ${sanitizeLogValue(e.message)}`);
+  }
+
+  let branchName = '';
+  if (ref) {
+    branchName = ref;
+  } else {
+    const resolvedRef = resolveRefFromGit(cwd, { allowShortSha: multiRepo });
+    branchName = resolvedRef ? resolveReportedBranch(cwd, resolvedRef) : '';
+  }
+
+  const commitId = deriveCommitId(cwd, process.env.ATOMGIT_SHA || process.env.GITHUB_SHA || '');
+
+  setOutput('git-url', gitUrl);
+  setOutput('branch-name', branchName);
+  setOutput('commit-id', commitId);
+}
+
+/** 读取多仓相关输入（均 trim；path 额外去除引号并识别 ./ 与 . 为空）。 */
+function readScanInputs() {
+  return {
+    repository: getInput('repository'),
+    ref: getInput('ref'),
+    pathInput: normalizePathInput(getInput('path'))
+  };
+}
+
+/** 定位扫描根：显式 path 优先，其次 repo_workspace，再按 .git 自动定位。
+ * path 显式传入时校验失败只回显用户输入并返回空串（由调用方退出）。
+ * @returns {string} 扫描根绝对路径；无法确定时为空串
+ */
+function resolveRepoPath(workspace, pathInput) {
+  if (pathInput) {
+    try {
+      const dir = resolveSourceDir(workspace, pathInput);
+      console.log(`[OK] 使用指定扫描根 path: ${dir}`);
+      return dir;
+    } catch (e) {
+      console.log(`[ERROR] path 输入非法: ${sanitizeLogValue(e.message)}`);
+      return '';
+    }
+  }
+
+  if (fs.existsSync(path.join(workspace, 'repo_workspace'))) {
+    const dir = path.join(workspace, 'repo_workspace');
+    console.log(`[OK] 使用 repo_workspace: ${dir}`);
+    return dir;
+  }
+
+  let gitDirOutput = '';
+  try {
+    gitDirOutput = execFileSync('find', [workspace, '-maxdepth', '3', '-name', '.git', '-type', 'd'], { encoding: 'utf-8' });
+  } catch (e) {
+    gitDirOutput = '';
+  }
+  const gitDir = gitDirOutput.trim().split('\n')[0];
+  if (gitDir) {
+    const dir = path.dirname(gitDir);
+    console.log(`[OK] 通过 .git 定位: ${dir}`);
+    return dir;
+  }
+
+  console.log('[ERROR] 无法确定代码目录');
+  return '';
+}
+
+/** 多仓门控：repository 非空，或扫描根 remote 与平台仓标识不一致。 */
+function detectMultiRepo(repository) {
+  const platformRepo = process.env.ATOMGIT_REPOSITORY || process.env.ATOMGIT_REPO
+    || process.env.GIT_REPOSITORY || process.env.GITHUB_REPOSITORY || '';
+  const multiRepo = isMultiRepoMode(
+    repository,
+    execCapture(['git', 'remote', 'get-url', 'origin']),
+    platformRepo
+  );
+  if (multiRepo) {
+    console.log('[INFO] 多仓模式已启用（repository 显式指定，或扫描根 remote 与平台仓不一致）');
+  }
+  return multiRepo;
+}
+
 async function run() {
   const extraArgs = getInput('extra_args');
+  const { repository, ref, pathInput } = readScanInputs();
   console.log('===== pre-commit-action 启动 =====');
+
+  const invalidInput = validateInputs(repository, ref);
+  if (invalidInput) {
+    console.log(`[ERROR] ${invalidInput}`);
+    process.exit(1);
+  }
 
   // Ref issue #17：临时报告目录生命周期管理，各退出路径由 exit 钩子统一兜底清理
   const cleanupState = { clean: true };
@@ -768,27 +896,17 @@ console.log('\n===== [1] 检查 Python 环境 =====');
     process.exit(1);
   }
 
-  let repoPath = '';
-
-  if (fs.existsSync(path.join(workspace, 'repo_workspace'))) {
-    repoPath = path.join(workspace, 'repo_workspace');
-    console.log(`[OK] 使用 repo_workspace: ${repoPath}`);
-  } else {
-    const gitDirOutput = execFileSync('find', [workspace, '-maxdepth', '3', '-name', '.git', '-type', 'd'], { encoding: 'utf-8' });
-    const gitDir = gitDirOutput.trim().split('\n')[0];
-    if (gitDir) {
-      repoPath = path.dirname(gitDir);
-      console.log(`[OK] 通过 .git 定位: ${repoPath}`);
-    }
-  }
-
-  if (!repoPath || !fs.existsSync(repoPath)) {
-    console.log('[ERROR] 无法确定代码目录');
+  const repoPath = resolveRepoPath(workspace, pathInput);
+  if (!repoPath) {
     process.exit(1);
   }
 
   process.chdir(repoPath);
   console.log(`代码目录: ${process.cwd()}`);
+
+  console.log('\n===== [3.1] 计算归属信息 =====');
+  const multiRepo = detectMultiRepo(repository);
+  writeAttributionOutputs(repository, ref, multiRepo);
 
   console.log('\n===== [4] 检查 .pre-commit-config.yaml =====');
   if (!fs.existsSync('.pre-commit-config.yaml')) {
@@ -803,7 +921,7 @@ console.log('\n===== [1] 检查 Python 环境 =====');
     console.log(`[INFO] 检测到自定义参数: ${sanitizeLogValue(extraArgs)}`);
     cmdResult = { type: 'args', args: extraArgs };
   } else {
-    cmdResult = buildAutoArgs();
+    cmdResult = buildAutoArgs(multiRepo);
   }
 
   // Ref issue #43：在 pre-commit 执行前清理共享 runner 上历史任务残留的默认目录报告，
@@ -854,7 +972,13 @@ module.exports = {
   collectScanReports,
   parsePreCommitLog,
   generateFallbackSarif,
-  resolveBaseRef
+  resolveBaseRef,
+  buildAutoArgs,
+  validateInputs,
+  writeAttributionOutputs,
+  readScanInputs,
+  resolveRepoPath,
+  detectMultiRepo
 };
 
 
@@ -1210,6 +1334,274 @@ module.exports = {
   parseDetectSecrets,
   TOOL_PARSERS
 };
+
+
+/***/ }),
+
+/***/ 610:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+"use strict";
+
+
+/**
+ * 分支名归一：把为目标仓解析出的 ref（分支 / tag / 短 sha）归一成"应上报的分支名"。
+ * git 调用失败一律降级返回原 ref，不抛异常（fail-open）。
+ */
+
+const { execFileSync } = __nccwpck_require__(317);
+
+/** 执行 git 并返回 trim 后的 stdout；失败返回空串。 */
+function gitValue(cwd, args) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+/** git 命令退出码是否为 0。 */
+function gitSucceeds(cwd, args) {
+  try {
+    execFileSync('git', args, { cwd, stdio: 'ignore' });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/** 从候选分支中挑选上报分支：精确命中优先，否则取第一个；无输入时返回 ref 原值。 */
+function pickBranch(branches, ref) {
+  if (!ref || !branches || branches.length === 0) return ref || '';
+  return branches.includes(ref) ? ref : branches[0];
+}
+
+/** 把 ref 归一为分支名：
+ * 1. ref 本身是本地分支 → 直接返回；
+ * 2. 否则取包含该 ref 的远端分支（去掉 remote 前缀）；
+ * 3. 都取不到 → 回落原 ref。
+ * @param {string} cwd git 仓目录
+ * @param {string} ref 分支 / tag / commitId
+ * @returns {string} 上报分支名；ref 为空时为空
+ */
+function resolveReportedBranch(cwd, ref) {
+  if (!ref) return '';
+
+  if (gitSucceeds(cwd, ['show-ref', '--verify', '--quiet', `refs/heads/${ref}`])) {
+    return ref;
+  }
+
+  const branches = gitValue(cwd, ['branch', '-r', '--contains', ref, '--format=%(refname:short)'])
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => line.replace(/^[^/]+\//, ''));
+
+  return pickBranch(branches, ref);
+}
+
+module.exports = { pickBranch, resolveReportedBranch };
+
+
+/***/ }),
+
+/***/ 667:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+"use strict";
+
+
+/**
+ * 多仓扫描支撑：路径解析 / 仓库标识校验 / URL 清洗 / git 元数据推断。
+ *
+ * 外部输入（repository / path / ref）先经此处校验再进入 git 命令；
+ * git 调用一律走 execFileSync 参数数组，不拼 shell。
+ * 所有 git 推断失败均返回空串，由调用方决定是否告警（fail-open，不阻断扫描）。
+ */
+
+const { execFileSync } = __nccwpck_require__(317);
+const fs = __nccwpck_require__(896);
+const path = __nccwpck_require__(928);
+
+// 完整 git URL：scheme://host/owner/repo(.git)，不含空格与额外路径段，允许尾部斜杠
+const FULL_GIT_URL_RE = /^https?:\/\/[^\s/]+\/[^\s/]+\/[^\s/]+\/?$/i;
+// 短写仓库标识：owner/name
+const REPO_SHORT_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+// 短写补全 host 的兜底值（平台默认 GitCode）
+const DEFAULT_HOST = 'gitcode.com';
+
+/** 执行 git 并返回 trim 后的 stdout；失败返回空串（如 detached HEAD 下 symbolic-ref 非零退出）。 */
+function gitValue(cwd, args) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+/** path 输入归一：去除首尾引号；空 / '.' / './' 视同未提供。 */
+function normalizePathInput(value) {
+  if (!value) return '';
+  const trimmed = String(value).trim().replace(/^['"]|['"]$/g, '').trim();
+  if (!trimmed || trimmed === '.' || trimmed === './') return '';
+  return trimmed;
+}
+
+/** 解析扫描根：显式 path 必须存在、是目录，且 realpath 仍在 workspace 内（防 ../ 与符号链接逃逸）。
+ * 未提供 path 时返回 workspace 的 realpath。
+ * @param {string} workspace 工作区根目录
+ * @param {string} input 已归一化的 path 输入（可为空）
+ * @returns {string} 扫描根绝对路径
+ */
+function resolveSourceDir(workspace, input) {
+  const ws = fs.realpathSync(workspace);
+  if (!input) return ws;
+
+  const abs = path.resolve(ws, input);
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+    throw new Error(`path is not a directory: ${input}`);
+  }
+
+  const real = fs.realpathSync(abs);
+  if (real !== ws && !real.startsWith(ws + path.sep)) {
+    throw new Error(`path escapes workspace: ${input}`);
+  }
+  return real;
+}
+
+/** 是否为完整 git URL。 */
+function isFullGitUrl(value) {
+  return FULL_GIT_URL_RE.test(String(value || '').trim());
+}
+
+/** 是否为 owner/name 短写仓库标识。 */
+function isValidRepoShortName(value) {
+  return REPO_SHORT_NAME_RE.test(String(value || '').trim());
+}
+
+/** 剥掉 URL 内嵌凭证（scheme://user:pass@host/...）与尾部斜杠。
+ * 未编码 @ 的密码按最后一个 @ 切分，避免密码里含 @ 时残留。
+ * @param {string} raw 原始 URL / remote 地址
+ * @returns {string} 可安全输出与记录的 URL
+ */
+function extractCleanGitUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  const withoutCredential = value.replace(/^([a-z]+:\/\/).*@/i, '$1');
+  return withoutCredential.replace(/\/+$/, '');
+}
+
+/** 从完整 git URL 提取 owner/name（去掉 host 与 .git 后缀）。 */
+function extractRepoFullFromGitUrl(url) {
+  const clean = extractCleanGitUrl(url);
+  const match = clean.match(/^[a-z]+:\/\/[^/]+\/(.+)$/i);
+  return match ? match[1].replace(/\.git$/i, '') : '';
+}
+
+/** 从完整 git URL 取 host（剥凭证后）。 */
+function hostOf(url) {
+  const match = extractCleanGitUrl(url).match(/^[a-z]+:\/\/([^/]+)/i);
+  return match ? match[1] : '';
+}
+
+/** 计算要上报的仓库 URL。
+ * repository 非空：完整 URL 直接剥凭证 / 尾斜杠；短写用扫描根 remote 的 host 拼完整 URL。
+ * repository 为空：取扫描根 remote（剥凭证）。
+ * @param {string} repository repository 输入
+ * @param {string} remoteUrl 扫描根 origin remote
+ * @returns {string} 完整 URL；都取不到时为空
+ * @throws {Error} repository 非空但不是合法形态
+ */
+function resolveGitUrl(repository, remoteUrl) {
+  const remote = extractCleanGitUrl(remoteUrl);
+  const input = String(repository || '').trim();
+  if (!input) return remote;
+
+  if (isFullGitUrl(input)) return extractCleanGitUrl(input);
+  if (isValidRepoShortName(input)) {
+    return `https://${hostOf(remote) || DEFAULT_HOST}/${input}`;
+  }
+  throw new Error(`invalid repository: ${input}`);
+}
+
+/** 从扫描根 HEAD 推断 ref：分支名 → detached 精确 tag → 短 sha。
+ * @param {string} cwd git 仓目录
+ * @param {{allowShortSha?: boolean}} [options] allowShortSha 为 false 时不做短 sha 兜底（单仓保持 tag 行为）
+ * @returns {string} ref；取不到为空
+ */
+function resolveRefFromGit(cwd, options = {}) {
+  const allowShortSha = options.allowShortSha !== false;
+
+  const branch = gitValue(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']);
+  if (branch) return branch;
+
+  const tag = gitValue(cwd, ['describe', '--tags', '--exact-match', 'HEAD']);
+  if (tag) return tag;
+
+  return allowShortSha ? gitValue(cwd, ['rev-parse', '--short', 'HEAD']) : '';
+}
+
+/** 取扫描根 HEAD 提交 ID；git 取不到时回落平台 SHA。 */
+function deriveCommitId(cwd, platformSha) {
+  return gitValue(cwd, ['rev-parse', 'HEAD']) || String(platformSha || '').trim();
+}
+
+/** 多仓门控：显式 repository，或扫描根 remote 指向的仓与平台仓标识不一致。
+ * 仅 path 显式不算多仓；remote 不可解析（本地路径 / file://）或平台仓标识异常时保守按单仓处理。
+ * @param {string} repository repository 输入
+ * @param {string} remoteUrl 扫描根 origin remote
+ * @param {string} platformRepo 平台仓标识（owner/name）
+ * @returns {boolean}
+ */
+function isMultiRepoMode(repository, remoteUrl, platformRepo) {
+  if (String(repository || '').trim()) return true;
+
+  const remote = extractCleanGitUrl(remoteUrl);
+  const platform = String(platformRepo || '').trim();
+  if (!isFullGitUrl(remote) || !isValidRepoShortName(platform)) return false;
+
+  return extractRepoFullFromGitUrl(remote) !== platform;
+}
+
+module.exports = {
+  normalizePathInput,
+  resolveSourceDir,
+  isFullGitUrl,
+  isValidRepoShortName,
+  extractCleanGitUrl,
+  extractRepoFullFromGitUrl,
+  resolveGitUrl,
+  resolveRefFromGit,
+  deriveCommitId,
+  isMultiRepoMode
+};
+
+
+/***/ }),
+
+/***/ 900:
+/***/ ((module) => {
+
+"use strict";
+
+
+/** 清洗日志中的不可信输入（Ref issue #48）：剔除 \r\n 与不可见控制字符，
+ * 防止外部可控内容（extra_args、文件名、命令参数）注入伪造日志行。
+ * 正常单行内容经清洗后保持不变。 */
+function sanitizeLogValue(value) {
+  // eslint-disable-next-line no-control-regex
+  return String(value).replace(/[\r\n\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+}
+
+module.exports = { sanitizeLogValue };
 
 
 /***/ }),
