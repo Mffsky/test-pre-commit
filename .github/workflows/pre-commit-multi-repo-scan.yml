@@ -17,8 +17,8 @@ jobs:
     steps:
       - name: checkout-target
         uses: actions/checkout@v4
-      - name: checkout-plugin # 插件仓以 gh-adapt-multi-repo 分支检出（含 GitHub 适配 + multi-repo）
-        run: git clone --depth 1 -b gh-adapt-multi-repo https://github.com/Mffsky/test-pre-commit.git .plugin
+      - name: checkout-plugin # 插件仓以 gh-adapt-multi-repo-ai 分支检出（含 GitHub 适配 + multi-repo）
+        run: git clone --depth 1 -b gh-adapt-multi-repo-ai https://github.com/Mffsky/test-pre-commit.git .plugin
       - name: pre-commit-scan
         uses: ./.plugin
         with:
