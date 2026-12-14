@@ -300,6 +300,22 @@ function resolveBaseRef(baseRef) {
   return 'FETCH_HEAD';
 }
 
+/** 判断 fromRef..HEAD 的增量提交范围是否为空（HEAD 为 fromRef 的祖先或两者相同）。
+ * 空范围意味着 pre-commit 没有文件可检查，会以「0 文件、成功」退出造成假绿灯。
+ * 典型场景：pull_request_target 事件运行在 base 分支上下文，workflow 未显式检出 PR head
+ * 时 HEAD 与 origin/<baseRef> 指向同一提交（见检视意见 d25ede16）。
+ * @param {string} fromRef 增量基线 ref
+ * @returns {boolean} 增量范围为空返回 true */
+function isIncrementalRangeEmpty(fromRef) {
+  try {
+    const count = execFileSync('git', ['rev-list', '--count', `${fromRef}..HEAD`], { encoding: 'utf-8' }).trim();
+    return Number(count) === 0;
+  } catch (e) {
+    // ref 不可解析等异常不阻断正常流程（resolveBaseRef 已保证基线 ref 可用）
+    return false;
+  }
+}
+
 /** 构造 pre-commit 运行参数。
  * 优先级：extra_args（调用方已提前处理）> 多仓全量 > 单仓 PR 增量 > 默认全量。
  * @param {boolean} multiRepo 是否多仓模式（多仓固定全量，不做单仓 PR 增量）
@@ -319,6 +335,16 @@ function buildAutoArgs(multiRepo) {
 
     // 增量基线由 checkout 全量检出生成（fetch-depth: 0），插件不注入任何凭证
     const fromRef = resolveBaseRef(baseRef);
+
+    // 空范围防护：pull_request_target 等事件默认检出 base 分支提交时 HEAD 与基线相同，
+    // --from-ref/--to-ref 增量范围为空，pre-commit 会「0 文件、成功」退出造成假绿灯。
+    // 检测到空范围即明确告警并按失败退出，避免空范围绿灯（见检视意见 d25ede16）。
+    if (isIncrementalRangeEmpty(fromRef)) {
+      console.log(`[ERROR] 增量范围为空：HEAD 与基线 ${sanitizeLogValue(fromRef)} 之间无新增提交。`);
+      console.log('[ERROR] 这通常发生在 pull_request_target 事件默认检出 base 分支提交的场景。');
+      console.log('[ERROR] 请在工作流 checkout 中显式检出 PR head（如 ref: ${{ github.event.pull_request.head.sha }}），或改用 --all-files 全量检查。');
+      process.exit(1);
+    }
 
     console.log(`[INFO] 使用 --from-ref ${fromRef} --to-ref HEAD 增量检查`);
     return { type: 'args', args: `--from-ref ${fromRef} --to-ref HEAD` };

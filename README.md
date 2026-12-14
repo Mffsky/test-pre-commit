@@ -22,6 +22,7 @@ PR 增量检查流程：
 1. 直接使用 checkout 全量检出（`fetch-depth: 0`）已生成的基线远端 ref `origin/<baseRef>`，无需插件自行认证 fetch
 2. 执行 `pre-commit run --from-ref origin/<baseRef> --to-ref HEAD`
 3. 若 `origin/<baseRef>` 不存在：仍传入 `gc_token` 时，走 `GIT_ASKPASS` 认证 fetch 兼容路径（日志打印 `[DEPRECATED]`）；未传时回退无凭证 `git fetch origin <baseRef>`（开源仓匿名可拉取），失败即明确报错退出并提示配置 `fetch-depth: 0`
+4. 若增量范围为空（HEAD 与基线之间无新增提交，常见于 `pull_request_target` 事件未显式检出 PR head 时默认检出 base 分支提交）则按失败退出并提示检出方式，避免「0 文件、成功」的假绿灯
 
 > 推荐配置：PR 场景的 checkout 步骤配置 `fetch-depth: 0`（全量检出），这是最可靠的方式。`gc_token` 输入为兼容保留，新接入无需传；存量 workflow 可继续使用，但建议迁移后删除。
 

@@ -1,9 +1,11 @@
 /**
- * buildAutoArgs 单测：PR 事件判定与增量/全量参数构造（GitHub 双平台适配）。
+ * buildAutoArgs 单测：PR 事件判定、增量/全量参数构造与空范围防护（GitHub 双平台适配）。
  *
- * 覆盖两条路径：
- *   1. GitHub `pull_request_target` 事件（注入 GITHUB_BASE_REF）→ PR 增量检查
+ * 覆盖四条路径：
+ *   1. GitHub `pull_request_target` 事件 + 显式检出 PR head（HEAD 领先 base）→ PR 增量检查
  *   2. GitHub push 事件（无 baseRef）→ 全量检查
+ *   3. `pull_request_target` 默认检出 base 分支（HEAD 与 base 相同）→ 空范围告警并失败退出
+ *   4. GitCode mr 事件 → PR 增量检查
  *
  * 用本地 bare 仓充当 origin，保证用例可离线执行。
  */
@@ -49,53 +51,112 @@ function inDir(dir, fn) {
   }
 }
 
-test('buildAutoArgs：GitHub pull_request_target 事件走 PR 增量检查', () => {
-  const { root, work } = setupRepos();
-  const origEvent = process.env.GITHUB_EVENT_NAME;
-  const origBase = process.env.GITHUB_BASE_REF;
+/** 屏蔽被测函数打到控制台的过程日志。 */
+function muteConsole(fn) {
+  const origLog = console.log;
+  console.log = () => {};
   try {
-    process.env.GITHUB_EVENT_NAME = 'pull_request_target';
-    process.env.GITHUB_BASE_REF = 'main';
-    const result = inDir(work, () => buildAutoArgs(false));
+    return fn();
+  } finally {
+    console.log = origLog;
+  }
+}
+
+/** 保存并替换环境变量，返回恢复函数。 */
+function withEnv(name, value) {
+  const orig = process.env[name];
+  if (value === undefined) {
+    delete process.env[name];
+  } else {
+    process.env[name] = value;
+  }
+  return () => {
+    if (orig === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = orig;
+    }
+  };
+}
+
+test('buildAutoArgs：GitHub pull_request_target 事件 + 检出 PR head 走 PR 增量检查', () => {
+  const { root, work } = setupRepos();
+  // 模拟显式检出 PR head：work 新增一个未推送提交，HEAD 领先 origin/main
+  git(work, ['commit', '--allow-empty', '-m', 'pr-change']);
+  const restoreEvent = withEnv('GITHUB_EVENT_NAME', 'pull_request_target');
+  const restoreBase = withEnv('GITHUB_BASE_REF', 'main');
+  try {
+    const result = inDir(work, () => muteConsole(() => buildAutoArgs(false)));
     assert.strictEqual(result.type, 'args');
     assert.ok(result.args.includes('--from-ref origin/main'), `期望增量参数，实际: ${result.args}`);
     assert.ok(result.args.includes('--to-ref HEAD'), `期望 --to-ref HEAD，实际: ${result.args}`);
   } finally {
-    if (origEvent === undefined) {
-      delete process.env.GITHUB_EVENT_NAME;
-    } else {
-      process.env.GITHUB_EVENT_NAME = origEvent;
-    }
-    if (origBase === undefined) {
-      delete process.env.GITHUB_BASE_REF;
-    } else {
-      process.env.GITHUB_BASE_REF = origBase;
-    }
+    restoreEvent();
+    restoreBase();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
 test('buildAutoArgs：GitHub push 事件（无 baseRef）走全量检查', () => {
   const { root, work } = setupRepos();
-  const origEvent = process.env.GITHUB_EVENT_NAME;
-  const origBase = process.env.GITHUB_BASE_REF;
+  const restoreEvent = withEnv('GITHUB_EVENT_NAME', 'push');
+  const restoreBase = withEnv('GITHUB_BASE_REF', undefined);
   try {
-    process.env.GITHUB_EVENT_NAME = 'push';
-    delete process.env.GITHUB_BASE_REF;
-    const result = inDir(work, () => buildAutoArgs(false));
+    const result = inDir(work, () => muteConsole(() => buildAutoArgs(false)));
     assert.strictEqual(result.type, 'args');
     assert.ok(result.args.includes('--all-files'), `期望全量参数，实际: ${result.args}`);
   } finally {
-    if (origEvent === undefined) {
-      delete process.env.GITHUB_EVENT_NAME;
-    } else {
-      process.env.GITHUB_EVENT_NAME = origEvent;
-    }
-    if (origBase === undefined) {
-      delete process.env.GITHUB_BASE_REF;
-    } else {
-      process.env.GITHUB_BASE_REF = origBase;
-    }
+    restoreEvent();
+    restoreBase();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildAutoArgs：pull_request_target 默认检出 base 分支时增量范围为空，告警并失败退出', () => {
+  const { root, work } = setupRepos();
+  const restoreEvent = withEnv('GITHUB_EVENT_NAME', 'pull_request_target');
+  const restoreBase = withEnv('GITHUB_BASE_REF', 'main');
+  const origExit = process.exit;
+  const logs = [];
+  const origLog = console.log;
+  let exitCode = null;
+  try {
+    process.exit = (code) => {
+      exitCode = code;
+      throw new Error('__EXIT__');
+    };
+    console.log = (line) => logs.push(String(line));
+    // 不新增提交：HEAD 与 origin/main 相同，模拟 pull_request_target 默认检出 base 分支上下文
+    assert.throws(
+      () => inDir(work, () => buildAutoArgs(false)),
+      /__EXIT__/
+    );
+    assert.strictEqual(exitCode, 1);
+    const output = logs.join('\n');
+    assert.ok(output.includes('增量范围为空'), '缺少空范围告警');
+    assert.ok(output.includes('pull_request.head.sha'), '缺少检出 PR head 的修复指引');
+  } finally {
+    process.exit = origExit;
+    console.log = origLog;
+    restoreEvent();
+    restoreBase();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildAutoArgs：GitCode mr 事件走 PR 增量检查', () => {
+  const { root, work } = setupRepos();
+  git(work, ['commit', '--allow-empty', '-m', 'mr-change']);
+  const restoreEvent = withEnv('ATOMGIT_EVENT_NAME', 'mr');
+  const restoreBase = withEnv('ATOMGIT_BASE_REF', 'main');
+  try {
+    const result = inDir(work, () => muteConsole(() => buildAutoArgs(false)));
+    assert.strictEqual(result.type, 'args');
+    assert.ok(result.args.includes('--from-ref origin/main'), `期望增量参数，实际: ${result.args}`);
+    assert.ok(result.args.includes('--to-ref HEAD'), `期望 --to-ref HEAD，实际: ${result.args}`);
+  } finally {
+    restoreEvent();
+    restoreBase();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

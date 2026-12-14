@@ -222,6 +222,9 @@ test('buildAutoArgs：门控矩阵决定最终参数', () => {
   assert.deepStrictEqual(result, { type: 'args', args: '--all-files' });
 
   const cwd = process.cwd();
+  // 夹具中 origin/main 与 HEAD 同提交（不真实 PR 状态）；新增提交使 HEAD 领先基线，
+  // 与 buildAutoArgs 的空范围防护（空增量按失败退出）语义一致
+  git(repoA, ['commit', '--allow-empty', '-m', 'pr-change']);
   process.chdir(repoA);
   try {
     ({ result } = capture(() => withEnv(prEnv, () => buildAutoArgs(false))));
