@@ -16,6 +16,18 @@ inputs:
         disabled_conditions: []
       validation:
         required_message: ""
+  github-token:
+    description: "GitHub 平台增量检查时 git fetch 认证 Token（仅 GitHub Actions 场景需要，如 secrets.GITHUB_TOKEN；GitCode 平台无需传）。基线 ref 缺失时用于 git fetch 认证；新接入请改用 checkout 的 fetch-depth: 0"
+    required: false
+    default: ""
+    layout:
+      type: "input"
+      label: "GitHub Token（GitHub 平台）"
+      extend_prop:
+        visible_conditions: []
+        disabled_conditions: []
+      validation:
+        required_message: ""
   extra_args:
     description: "pre-commit 运行参数。为空时使用 --all-files 检查全量文件；填写时按指定参数执行"
     required: false

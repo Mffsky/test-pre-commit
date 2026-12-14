@@ -67,11 +67,12 @@ function getInput(name) {
   return trimmed;
 }
 
-/** 输出 action output（GitCode STEP_OUTPUT 机制，与 openlibing-upload-sarif 一致） */
+/** 输出 action output（GitHub GITHUB_OUTPUT / GitCode STEP_OUTPUT 双平台机制）。
+ * 两平台均为追加式文件写入（key=value 一行），仅环境变量名不同。 */
 function setOutput(key, value) {
-  const stepOutput = process.env.STEP_OUTPUT;
+  const stepOutput = process.env.GITHUB_OUTPUT || process.env.STEP_OUTPUT;
   if (!stepOutput) {
-    console.log(`[WARN] STEP_OUTPUT env not set, skip output: ${key}=${value}`);
+    console.log(`[WARN] GITHUB_OUTPUT/STEP_OUTPUT env not set, skip output: ${key}=${value}`);
     return;
   }
   let filePath;
@@ -81,7 +82,7 @@ function setOutput(key, value) {
     // 文件不存在但父目录有效时按文件路径追加（appendFileSync 自动创建）
     const parentDir = path.dirname(stepOutput);
     if (!(fs.existsSync(parentDir) && fs.statSync(parentDir).isDirectory())) {
-      console.log(`[WARN] STEP_OUTPUT path is invalid, skip output: ${key}=${value}`);
+      console.log(`[WARN] GITHUB_OUTPUT/STEP_OUTPUT path is invalid, skip output: ${key}=${value}`);
       return;
     }
     filePath = stepOutput;
@@ -265,7 +266,7 @@ function resolveBaseRef(baseRef) {
   console.log(`[WARN] 未找到基线 ref origin/${sanitizeLogValue(baseRef)}，回退为直接 fetch 目标分支`);
   console.log('[WARN] 原因：checkout 未做全量检出（fetch-depth: 0），未生成基线远端 ref');
 
-  const token = getInput('gc_token');
+  const token = getInput('gc_token') || getInput('github-token');
   if (token) {
     // 兼容存量调用方：仍传入 gc_token 时保持原有的 askpass 认证 fetch 行为
     console.log('[DEPRECATED] gc_token 输入已废弃（仅兼容保留）；建议 checkout 配置 fetch-depth: 0 后删除该输入');
@@ -304,8 +305,8 @@ function resolveBaseRef(baseRef) {
  * @param {boolean} multiRepo 是否多仓模式（多仓固定全量，不做单仓 PR 增量）
  */
 function buildAutoArgs(multiRepo) {
-  const eventName = (process.env.ATOMGIT_EVENT_NAME || '').toLowerCase();
-  const baseRef = process.env.ATOMGIT_BASE_REF || '';
+  const eventName = (process.env.GITHUB_EVENT_NAME || process.env.ATOMGIT_EVENT_NAME || '').toLowerCase();
+  const baseRef = process.env.GITHUB_BASE_REF || process.env.ATOMGIT_BASE_REF || '';
   console.log(`[INFO] 当前事件: ${eventName || '(未知)'}, 目标分支: ${sanitizeLogValue(baseRef) || '(无)'}`);
 
   if (multiRepo) {
@@ -573,8 +574,8 @@ function generateFallbackSarif(preCommitOutput, existingSarifNames) {
 /** 是否为 PR 类型触发（门禁场景：pre-commit 检查失败必须退出阻塞合并）。
  * 与 buildAutoArgs 的 PR 判断保持一致。 */
 function isPrEvent() {
-  const eventName = (process.env.ATOMGIT_EVENT_NAME || '').toLowerCase();
-  const baseRef = process.env.ATOMGIT_BASE_REF || '';
+  const eventName = (process.env.GITHUB_EVENT_NAME || process.env.ATOMGIT_EVENT_NAME || '').toLowerCase();
+  const baseRef = process.env.GITHUB_BASE_REF || process.env.ATOMGIT_BASE_REF || '';
   return (eventName === 'mr' || eventName === 'pull_request' || eventName === 'note') && baseRef;
 }
 
@@ -619,7 +620,7 @@ function collectScanReports(preCommitOutput) {
   }
 
   const reportDir = getInput('report-dir') || REPORT_DIR_DEFAULT;
-  const workspace = process.env.WORKSPACE || process.cwd();
+  const workspace = process.env.GITHUB_WORKSPACE || process.env.WORKSPACE || process.cwd();
 
   // 用户提供的报告（绝对路径列表）：
   //   1) sarif-file 输入：逗号分隔的文件/目录（目录非递归扫描 *.sarif），与 openlibing-upload-sarif 一致
@@ -889,7 +890,7 @@ console.log('\n===== [1] 检查 Python 环境 =====');
   execFile('python', ['-m', 'pre_commit', '--version']);
 
   console.log('\n===== [3] 定位代码目录 =====');
-  const workspace = process.env.WORKSPACE || process.cwd();
+  const workspace = process.env.GITHUB_WORKSPACE || process.env.WORKSPACE || process.cwd();
 
   if (!/^\/[\w\-/.]+$/.test(workspace)) {
     console.log('[ERROR] Invalid workspace path');
