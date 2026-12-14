@@ -183,4 +183,3 @@ test('resolveBaseRef：缺失基线 ref 但传入 gc_token 时走兼容路径并
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
