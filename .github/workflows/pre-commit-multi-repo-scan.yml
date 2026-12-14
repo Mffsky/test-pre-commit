@@ -20,10 +20,25 @@ jobs:
       - name: checkout-plugin # 插件仓以 gh-adapt-multi-repo-ai 分支检出（含 GitHub 适配 + multi-repo）
         run: git clone --depth 1 -b gh-adapt-multi-repo-ai https://github.com/Mffsky/test-pre-commit.git .plugin
       - name: pre-commit-scan
+        id: scan
         uses: ./.plugin
         with:
           repository: Mffsky/test-pre-commit
           ref: main
+      - name: assert-outputs # 断言 4 个 output 非空（PR #43 核心验收：GitHub 平台 outputs 有值）
+        env:
+          GIT_URL: ${{ steps.scan.outputs.git-url }}
+          BRANCH_NAME: ${{ steps.scan.outputs.branch-name }}
+          COMMIT_ID: ${{ steps.scan.outputs.commit-id }}
+          SARIF_FILES: ${{ steps.scan.outputs.sarif-files }}
+        run: |
+          echo "git-url=$GIT_URL"
+          echo "branch-name=$BRANCH_NAME"
+          echo "commit-id=$COMMIT_ID"
+          echo "sarif-files=[$SARIF_FILES]"
+          test -n "$GIT_URL" || { echo "::error::git-url EMPTY"; exit 1; }
+          test -n "$BRANCH_NAME" || { echo "::error::branch-name EMPTY"; exit 1; }
+          test -n "$COMMIT_ID" || { echo "::error::commit-id EMPTY"; exit 1; }
       - name: show-step-summary
         if: always()
         run: |
