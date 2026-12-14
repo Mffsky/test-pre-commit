@@ -11,19 +11,20 @@
 
 ## 工作模式
 
-| 触发事件                   | 检查方式                                    | 说明               |
-| -------------------------- | ------------------------------------------- | ------------------ |
-| PR（mr/pull_request/note） | `--from-ref origin/<baseRef> --to-ref HEAD` | 仅检查 PR 变更文件 |
-| 其他事件                   | `--all-files`                               | 全量检查所有文件   |
-| 多仓模式（见下节）         | `--all-files`                               | 固定全量，不做增量 |
+| 触发事件                         | 检查方式                                    | 说明               |
+| -------------------------------- | ------------------------------------------- | ------------------ |
+| PR（mr / pull_request\* / note） | `--from-ref origin/<baseRef> --to-ref HEAD` | 仅检查 PR 变更文件 |
+| 其他事件                         | `--all-files`                               | 全量检查所有文件   |
+| 多仓模式（见下节）               | `--all-files`                               | 固定全量，不做增量 |
 
 PR 增量检查流程：
 
 1. 直接使用 checkout 全量检出（`fetch-depth: 0`）已生成的基线远端 ref `origin/<baseRef>`，无需插件自行认证 fetch
 2. 执行 `pre-commit run --from-ref origin/<baseRef> --to-ref HEAD`
-3. 若 `origin/<baseRef>` 不存在：存量调用方仍传入 `gc_token` 时，走原 `GIT_ASKPASS` 认证 fetch 兼容路径（日志打印 `[DEPRECATED]`）；未传 `gc_token` 时回退无凭证 `git fetch origin <baseRef>`，失败即明确报错退出并提示配置 `fetch-depth: 0`
+3. 若 `origin/<baseRef>` 不存在：仍传入 `gc_token` 时，走 `GIT_ASKPASS` 认证 fetch 兼容路径（日志打印 `[DEPRECATED]`）；未传时回退无凭证 `git fetch origin <baseRef>`（开源仓匿名可拉取），失败即明确报错退出并提示配置 `fetch-depth: 0`
+4. 若增量范围为空（HEAD 与基线之间无新增提交，常见于 `pull_request_target` 事件未显式检出 PR head 时默认检出 base 分支提交）则按失败退出并提示检出方式，避免「0 文件、成功」的假绿灯
 
-> 推荐配置：PR 场景的 checkout 步骤配置 `fetch-depth: 0`（全量检出），这是最可靠的方式。`gc_token` 输入**已废弃（仅兼容保留）**，新接入无需传；存量 workflow 可继续使用，但建议迁移后删除。
+> 推荐配置：PR 场景的 checkout 步骤配置 `fetch-depth: 0`（全量检出），这是最可靠的方式。`gc_token` 输入为兼容保留，新接入无需传；存量 workflow 可继续使用，但建议迁移后删除。
 
 ## 输入参数
 
@@ -289,8 +290,8 @@ repos:
 
 ## 注意事项
 
-- 运行前需先使用 `checkout` 检出代码；PR 增量检查推荐配置 `fetch-depth: 0`（浅检出不生成基线 ref，将回退 `git fetch`：传 `gc_token` 走兼容认证路径，否则依赖 checkout 持久化凭证，通常不可用）
+- 运行前需先使用 `checkout` 检出代码；PR 增量检查推荐配置 `fetch-depth: 0`（浅检出不生成基线 ref，将回退 `git fetch`：传 `gc_token` 走兼容认证路径，否则匿名拉取，开源仓可用）
 - 运行前需先使用 `setup-python` 配置 Python 环境
 - 项目根目录需包含 `.pre-commit-config.yaml` 配置文件
-- PR 增量检查依赖 `ATOMGIT_BASE_REF` 和 `ATOMGIT_HEAD_REF` 环境变量
+- PR 增量检查依赖平台注入的目标分支环境变量：GitHub 为 `GITHUB_EVENT_NAME` / `GITHUB_BASE_REF`，GitCode 为 `ATOMGIT_EVENT_NAME` / `ATOMGIT_BASE_REF`
 - **强烈建议配置 `PIP_MIRROR_DEFAULT` / `GO_PROXY_DEFAULT` 环境变量**（见「环境变量」章节）：未配置时回退 PyPI / Go 官方源，慢网/内网 runner 下钩子依赖安装可能耗时数分钟甚至超时

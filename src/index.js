@@ -61,11 +61,12 @@ function getInput(name) {
   return trimmed;
 }
 
-/** 输出 action output（GitCode STEP_OUTPUT 机制，与 openlibing-upload-sarif 一致） */
+/** 输出 action output（GitHub GITHUB_OUTPUT / GitCode STEP_OUTPUT 双平台机制）。
+ * 两平台均为追加式文件写入（key=value 一行），仅环境变量名不同。 */
 function setOutput(key, value) {
-  const stepOutput = process.env.STEP_OUTPUT;
+  const stepOutput = process.env.GITHUB_OUTPUT || process.env.STEP_OUTPUT;
   if (!stepOutput) {
-    console.log(`[WARN] STEP_OUTPUT env not set, skip output: ${key}=${value}`);
+    console.log(`[WARN] GITHUB_OUTPUT/STEP_OUTPUT env not set, skip output: ${key}=${value}`);
     return;
   }
   let filePath;
@@ -75,7 +76,7 @@ function setOutput(key, value) {
     // 文件不存在但父目录有效时按文件路径追加（appendFileSync 自动创建）
     const parentDir = path.dirname(stepOutput);
     if (!(fs.existsSync(parentDir) && fs.statSync(parentDir).isDirectory())) {
-      console.log(`[WARN] STEP_OUTPUT path is invalid, skip output: ${key}=${value}`);
+      console.log(`[WARN] GITHUB_OUTPUT/STEP_OUTPUT path is invalid, skip output: ${key}=${value}`);
       return;
     }
     filePath = stepOutput;
@@ -226,8 +227,8 @@ function printBaseRefFixHint(baseRef) {
     '    uses: checkout',
     '    with:',
     '      fetch-depth: 0',
-    '原因：未生成基线远端 ref，且未传入 gc_token，回退 git fetch 无可用凭证（GitCode 托管 checkout 默认不持久化凭证）。',
-    '存量 workflow 仍可继续传入 gc_token（已废弃，仅兼容），但建议迁移为 fetch-depth: 0 后删除该输入。',
+    '原因：未生成基线远端 ref，且未传入 gc_token，回退 git fetch 无可用凭证（托管 checkout 默认不持久化凭证）。',
+    '存量 workflow 仍可继续传入 gc_token（兼容保留），但建议迁移为 fetch-depth: 0 后删除该输入。',
   ];
   lines.forEach((line) => console.log(`[ERROR] ${line}`));
 }
@@ -245,7 +246,7 @@ function warnIfShallowClone() {
 /** 解析 PR 增量比较的基线 ref。
  * 优先使用 checkout 全量检出（fetch-depth: 0）已生成的远端基线 ref origin/<baseRef>；
  * 缺失时若存量调用方仍传入 gc_token（已废弃，仅兼容），走原 askpass 认证 fetch 路径并打印废弃警告；
- * 仅当既无基线 ref 又无 gc_token 时才做无凭证 fetch，失败即 fail-closed。
+ * 否则做无凭证 fetch（开源仓场景匿名可拉取），失败即 fail-closed。
  * @param {string} baseRef PR 目标分支
  * @returns {string} 可作为 pre-commit --from-ref 的 ref */
 function resolveBaseRef(baseRef) {
@@ -259,20 +260,20 @@ function resolveBaseRef(baseRef) {
   console.log(`[WARN] 未找到基线 ref origin/${sanitizeLogValue(baseRef)}，回退为直接 fetch 目标分支`);
   console.log('[WARN] 原因：checkout 未做全量检出（fetch-depth: 0），未生成基线远端 ref');
 
-  const token = getInput('gc_token');
-  if (token) {
+  const gcToken = getInput('gc_token');
+  if (gcToken) {
     // 兼容存量调用方：仍传入 gc_token 时保持原有的 askpass 认证 fetch 行为
     console.log('[DEPRECATED] gc_token 输入已废弃（仅兼容保留）；建议 checkout 配置 fetch-depth: 0 后删除该输入');
-    const askpassScript = createGitAskpass(token);
+    const askpassScript = createGitAskpass(gcToken);
     try {
       execFile('git', ['fetch', 'origin', baseRef], {
         env: askpassScript
-          ? { ...process.env, GIT_ASKPASS: askpassScript, PRE_COMMIT_GC_TOKEN: token, GIT_TERMINAL_PROMPT: '0' }
+          ? { ...process.env, GIT_ASKPASS: askpassScript, PRE_COMMIT_GC_TOKEN: gcToken, GIT_TERMINAL_PROMPT: '0' }
           : process.env
       });
     } catch (e) {
       console.log(`[ERROR] 拉取目标分支 ${sanitizeLogValue(baseRef)} 失败: ${sanitizeLogValue(e.message)}`);
-      console.log('[ERROR] 请确认 gc_token 具备读取目标分支权限，或在 checkout 配置 fetch-depth: 0 后删除 gc_token');
+      console.log('[ERROR] 请确认 gc_token 具备读取目标分支权限，或在 checkout 配置 fetch-depth: 0 后删除该输入');
       process.exit(1);
     } finally {
       // 无论 fetch 成功与否都立即清理凭证脚本，缩小 token 暂存时间窗
@@ -293,13 +294,29 @@ function resolveBaseRef(baseRef) {
   return 'FETCH_HEAD';
 }
 
+/** 判断 fromRef..HEAD 的增量提交范围是否为空（HEAD 为 fromRef 的祖先或两者相同）。
+ * 空范围意味着 pre-commit 没有文件可检查，会以「0 文件、成功」退出造成假绿灯。
+ * 典型场景：pull_request_target 事件运行在 base 分支上下文，workflow 未显式检出 PR head
+ * 时 HEAD 与 origin/<baseRef> 指向同一提交（见检视意见 d25ede16）。
+ * @param {string} fromRef 增量基线 ref
+ * @returns {boolean} 增量范围为空返回 true */
+function isIncrementalRangeEmpty(fromRef) {
+  try {
+    const count = execFileSync('git', ['rev-list', '--count', `${fromRef}..HEAD`], { encoding: 'utf-8' }).trim();
+    return Number(count) === 0;
+  } catch (e) {
+    // ref 不可解析等异常不阻断正常流程（resolveBaseRef 已保证基线 ref 可用）
+    return false;
+  }
+}
+
 /** 构造 pre-commit 运行参数。
  * 优先级：extra_args（调用方已提前处理）> 多仓全量 > 单仓 PR 增量 > 默认全量。
  * @param {boolean} multiRepo 是否多仓模式（多仓固定全量，不做单仓 PR 增量）
  */
 function buildAutoArgs(multiRepo) {
-  const eventName = (process.env.ATOMGIT_EVENT_NAME || '').toLowerCase();
-  const baseRef = process.env.ATOMGIT_BASE_REF || '';
+  const eventName = (process.env.GITHUB_EVENT_NAME || process.env.ATOMGIT_EVENT_NAME || '').toLowerCase();
+  const baseRef = process.env.GITHUB_BASE_REF || process.env.ATOMGIT_BASE_REF || '';
   console.log(`[INFO] 当前事件: ${eventName || '(未知)'}, 目标分支: ${sanitizeLogValue(baseRef) || '(无)'}`);
 
   if (multiRepo) {
@@ -307,11 +324,21 @@ function buildAutoArgs(multiRepo) {
     return { type: 'args', args: '--all-files' };
   }
 
-  if ((eventName === 'mr' || eventName === 'pull_request' || eventName === 'note') && baseRef) {
+  if ((eventName === 'mr' || eventName.startsWith('pull_request') || eventName === 'note') && baseRef) {
     console.log(`[INFO] 检测到 PR 事件，目标分支: ${sanitizeLogValue(baseRef)}`);
 
     // 增量基线由 checkout 全量检出生成（fetch-depth: 0），插件不注入任何凭证
     const fromRef = resolveBaseRef(baseRef);
+
+    // 空范围防护：pull_request_target 等事件默认检出 base 分支提交时 HEAD 与基线相同，
+    // --from-ref/--to-ref 增量范围为空，pre-commit 会「0 文件、成功」退出造成假绿灯。
+    // 检测到空范围即明确告警并按失败退出，避免空范围绿灯（见检视意见 d25ede16）。
+    if (isIncrementalRangeEmpty(fromRef)) {
+      console.log(`[ERROR] 增量范围为空：HEAD 与基线 ${sanitizeLogValue(fromRef)} 之间无新增提交。`);
+      console.log('[ERROR] 这通常发生在 pull_request_target 事件默认检出 base 分支提交的场景。');
+      console.log('[ERROR] 请在工作流 checkout 中显式检出 PR head（如 ref: ${{ github.event.pull_request.head.sha }}），或改用 --all-files 全量检查。');
+      process.exit(1);
+    }
 
     console.log(`[INFO] 使用 --from-ref ${fromRef} --to-ref HEAD 增量检查`);
     return { type: 'args', args: `--from-ref ${fromRef} --to-ref HEAD` };
@@ -567,9 +594,9 @@ function generateFallbackSarif(preCommitOutput, existingSarifNames) {
 /** 是否为 PR 类型触发（门禁场景：pre-commit 检查失败必须退出阻塞合并）。
  * 与 buildAutoArgs 的 PR 判断保持一致。 */
 function isPrEvent() {
-  const eventName = (process.env.ATOMGIT_EVENT_NAME || '').toLowerCase();
-  const baseRef = process.env.ATOMGIT_BASE_REF || '';
-  return (eventName === 'mr' || eventName === 'pull_request' || eventName === 'note') && baseRef;
+  const eventName = (process.env.GITHUB_EVENT_NAME || process.env.ATOMGIT_EVENT_NAME || '').toLowerCase();
+  const baseRef = process.env.GITHUB_BASE_REF || process.env.ATOMGIT_BASE_REF || '';
+  return (eventName === 'mr' || eventName.startsWith('pull_request') || eventName === 'note') && baseRef;
 }
 
 /** 清理默认报告目录中的历史残留 SARIF（Ref issue #43）。
@@ -613,7 +640,7 @@ function collectScanReports(preCommitOutput) {
   }
 
   const reportDir = getInput('report-dir') || REPORT_DIR_DEFAULT;
-  const workspace = process.env.WORKSPACE || process.cwd();
+  const workspace = process.env.GITHUB_WORKSPACE || process.env.WORKSPACE || process.cwd();
 
   // 用户提供的报告（绝对路径列表）：
   //   1) sarif-file 输入：逗号分隔的文件/目录（目录非递归扫描 *.sarif），与 openlibing-upload-sarif 一致
@@ -883,7 +910,7 @@ console.log('\n===== [1] 检查 Python 环境 =====');
   execFile('python', ['-m', 'pre_commit', '--version']);
 
   console.log('\n===== [3] 定位代码目录 =====');
-  const workspace = process.env.WORKSPACE || process.cwd();
+  const workspace = process.env.GITHUB_WORKSPACE || process.env.WORKSPACE || process.cwd();
 
   if (!/^\/[\w\-/.]+$/.test(workspace)) {
     console.log('[ERROR] Invalid workspace path');
