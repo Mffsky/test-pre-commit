@@ -1,0 +1,34 @@
+name: pre-commit-multi-repo-scan
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/pre-commit-multi-repo-scan.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  pre-commit-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout-target
+        uses: actions/checkout@v4
+      - name: checkout-plugin # 插件仓以 gh-adapt-multi-repo 分支检出（含 GitHub 适配 + multi-repo）
+        run: git clone --depth 1 -b gh-adapt-multi-repo https://github.com/Mffsky/test-pre-commit.git .plugin
+      - name: pre-commit-scan
+        uses: ./.plugin
+        with:
+          repository: Mffsky/test-pre-commit
+          ref: main
+      - name: show-step-summary
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP"/_runner_file_commands/step_summary_*; do
+            [ -e "$f" ] || continue
+            echo "===== $(basename "$f") ====="
+            cat "$f"
+          done
