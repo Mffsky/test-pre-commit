@@ -227,8 +227,8 @@ function printBaseRefFixHint(baseRef) {
     '    uses: checkout',
     '    with:',
     '      fetch-depth: 0',
-    '原因：未生成基线远端 ref，且未传入 gc_token，回退 git fetch 无可用凭证（GitCode 托管 checkout 默认不持久化凭证）。',
-    '存量 workflow 仍可继续传入 gc_token（已废弃，仅兼容），但建议迁移为 fetch-depth: 0 后删除该输入。',
+    '原因：未生成基线远端 ref，且未传入 gc_token（GitCode）/ github-token（GitHub），回退 git fetch 无可用凭证（托管 checkout 默认不持久化凭证）。',
+    '存量 workflow 仍可继续传入 gc_token / github-token（兼容保留），但建议迁移为 fetch-depth: 0 后删除该输入。',
   ];
   lines.forEach((line) => console.log(`[ERROR] ${line}`));
 }
@@ -260,10 +260,16 @@ function resolveBaseRef(baseRef) {
   console.log(`[WARN] 未找到基线 ref origin/${sanitizeLogValue(baseRef)}，回退为直接 fetch 目标分支`);
   console.log('[WARN] 原因：checkout 未做全量检出（fetch-depth: 0），未生成基线远端 ref');
 
-  const token = getInput('gc_token') || getInput('github-token');
+  const gcToken = getInput('gc_token');
+  const ghToken = getInput('github-token');
+  const token = gcToken || ghToken;
   if (token) {
     // 兼容存量调用方：仍传入 gc_token 时保持原有的 askpass 认证 fetch 行为
-    console.log('[DEPRECATED] gc_token 输入已废弃（仅兼容保留）；建议 checkout 配置 fetch-depth: 0 后删除该输入');
+    if (gcToken) {
+      console.log('[DEPRECATED] gc_token 输入已废弃（仅兼容保留）；建议 checkout 配置 fetch-depth: 0 后删除该输入');
+    } else {
+      console.log('[INFO] 使用 github-token 进行基线分支认证 fetch');
+    }
     const askpassScript = createGitAskpass(token);
     try {
       execFile('git', ['fetch', 'origin', baseRef], {
@@ -273,7 +279,7 @@ function resolveBaseRef(baseRef) {
       });
     } catch (e) {
       console.log(`[ERROR] 拉取目标分支 ${sanitizeLogValue(baseRef)} 失败: ${sanitizeLogValue(e.message)}`);
-      console.log('[ERROR] 请确认 gc_token 具备读取目标分支权限，或在 checkout 配置 fetch-depth: 0 后删除 gc_token');
+      console.log(`[ERROR] 请确认 ${gcToken ? 'gc_token' : 'github-token'} 具备读取目标分支权限，或在 checkout 配置 fetch-depth: 0 后删除该输入`);
       process.exit(1);
     } finally {
       // 无论 fetch 成功与否都立即清理凭证脚本，缩小 token 暂存时间窗
@@ -308,7 +314,7 @@ function buildAutoArgs(multiRepo) {
     return { type: 'args', args: '--all-files' };
   }
 
-  if ((eventName === 'mr' || eventName === 'pull_request' || eventName === 'note') && baseRef) {
+  if ((eventName === 'mr' || eventName.startsWith('pull_request') || eventName === 'note') && baseRef) {
     console.log(`[INFO] 检测到 PR 事件，目标分支: ${sanitizeLogValue(baseRef)}`);
 
     // 增量基线由 checkout 全量检出生成（fetch-depth: 0），插件不注入任何凭证
@@ -570,7 +576,7 @@ function generateFallbackSarif(preCommitOutput, existingSarifNames) {
 function isPrEvent() {
   const eventName = (process.env.GITHUB_EVENT_NAME || process.env.ATOMGIT_EVENT_NAME || '').toLowerCase();
   const baseRef = process.env.GITHUB_BASE_REF || process.env.ATOMGIT_BASE_REF || '';
-  return (eventName === 'mr' || eventName === 'pull_request' || eventName === 'note') && baseRef;
+  return (eventName === 'mr' || eventName.startsWith('pull_request') || eventName === 'note') && baseRef;
 }
 
 /** 清理默认报告目录中的历史残留 SARIF（Ref issue #43）。
