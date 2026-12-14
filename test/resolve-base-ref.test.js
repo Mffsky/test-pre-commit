@@ -184,31 +184,3 @@ test('resolveBaseRef：缺失基线 ref 但传入 gc_token 时走兼容路径并
   }
 });
 
-test('resolveBaseRef：缺失基线 ref 但传入 github-token 时走兼容路径且不打印 gc_token 废弃警告', () => {
-  const { root, work } = setupRepos();
-  const origToken = process.env.INPUT_GITHUB_TOKEN;
-  const logs = [];
-  const origLog = console.log;
-  try {
-    process.env.INPUT_GITHUB_TOKEN = 'fake-token-for-github';
-    git(work, ['update-ref', '-d', 'refs/remotes/origin/main']);
-    let fromRef;
-    try {
-      console.log = (line) => logs.push(String(line));
-      fromRef = inDir(work, () => resolveBaseRef('main'));
-    } finally {
-      console.log = origLog;
-    }
-    assert.strictEqual(fromRef, 'FETCH_HEAD');
-    const joined = logs.join('\n');
-    assert.ok(joined.includes('github-token'), '缺少 github-token 认证路径提示');
-    assert.ok(!joined.includes('[DEPRECATED]'), '仅传 github-token 时不应打印 gc_token 废弃警告');
-  } finally {
-    if (origToken === undefined) {
-      delete process.env.INPUT_GITHUB_TOKEN;
-    } else {
-      process.env.INPUT_GITHUB_TOKEN = origToken;
-    }
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});

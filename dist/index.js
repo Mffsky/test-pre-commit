@@ -233,8 +233,8 @@ function printBaseRefFixHint(baseRef) {
     '    uses: checkout',
     '    with:',
     '      fetch-depth: 0',
-    '原因：未生成基线远端 ref，且未传入 gc_token（GitCode）/ github-token（GitHub），回退 git fetch 无可用凭证（托管 checkout 默认不持久化凭证）。',
-    '存量 workflow 仍可继续传入 gc_token / github-token（兼容保留），但建议迁移为 fetch-depth: 0 后删除该输入。',
+    '原因：未生成基线远端 ref，且未传入 gc_token，回退 git fetch 无可用凭证（托管 checkout 默认不持久化凭证）。',
+    '存量 workflow 仍可继续传入 gc_token（兼容保留），但建议迁移为 fetch-depth: 0 后删除该输入。',
   ];
   lines.forEach((line) => console.log(`[ERROR] ${line}`));
 }
@@ -252,7 +252,7 @@ function warnIfShallowClone() {
 /** 解析 PR 增量比较的基线 ref。
  * 优先使用 checkout 全量检出（fetch-depth: 0）已生成的远端基线 ref origin/<baseRef>；
  * 缺失时若存量调用方仍传入 gc_token（已废弃，仅兼容），走原 askpass 认证 fetch 路径并打印废弃警告；
- * 仅当既无基线 ref 又无 gc_token 时才做无凭证 fetch，失败即 fail-closed。
+ * 否则做无凭证 fetch（开源仓场景匿名可拉取），失败即 fail-closed。
  * @param {string} baseRef PR 目标分支
  * @returns {string} 可作为 pre-commit --from-ref 的 ref */
 function resolveBaseRef(baseRef) {
@@ -267,25 +267,19 @@ function resolveBaseRef(baseRef) {
   console.log('[WARN] 原因：checkout 未做全量检出（fetch-depth: 0），未生成基线远端 ref');
 
   const gcToken = getInput('gc_token');
-  const ghToken = getInput('github-token');
-  const token = gcToken || ghToken;
-  if (token) {
+  if (gcToken) {
     // 兼容存量调用方：仍传入 gc_token 时保持原有的 askpass 认证 fetch 行为
-    if (gcToken) {
-      console.log('[DEPRECATED] gc_token 输入已废弃（仅兼容保留）；建议 checkout 配置 fetch-depth: 0 后删除该输入');
-    } else {
-      console.log('[INFO] 使用 github-token 进行基线分支认证 fetch');
-    }
-    const askpassScript = createGitAskpass(token);
+    console.log('[DEPRECATED] gc_token 输入已废弃（仅兼容保留）；建议 checkout 配置 fetch-depth: 0 后删除该输入');
+    const askpassScript = createGitAskpass(gcToken);
     try {
       execFile('git', ['fetch', 'origin', baseRef], {
         env: askpassScript
-          ? { ...process.env, GIT_ASKPASS: askpassScript, PRE_COMMIT_GC_TOKEN: token, GIT_TERMINAL_PROMPT: '0' }
+          ? { ...process.env, GIT_ASKPASS: askpassScript, PRE_COMMIT_GC_TOKEN: gcToken, GIT_TERMINAL_PROMPT: '0' }
           : process.env
       });
     } catch (e) {
       console.log(`[ERROR] 拉取目标分支 ${sanitizeLogValue(baseRef)} 失败: ${sanitizeLogValue(e.message)}`);
-      console.log(`[ERROR] 请确认 ${gcToken ? 'gc_token' : 'github-token'} 具备读取目标分支权限，或在 checkout 配置 fetch-depth: 0 后删除该输入`);
+      console.log('[ERROR] 请确认 gc_token 具备读取目标分支权限，或在 checkout 配置 fetch-depth: 0 后删除该输入');
       process.exit(1);
     } finally {
       // 无论 fetch 成功与否都立即清理凭证脚本，缩小 token 暂存时间窗
